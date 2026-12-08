@@ -1,4 +1,3 @@
-const { exec } = require("child_process");
 const xpath = require('xpath');
 const path = require('path');
 const http = require('http.min');
@@ -13,7 +12,7 @@ const Net = require('net');
 const {Telnet} = require(path.join(__dirname,'/Telnet-meta')); 
 const Promise = require('bluebird');
 const mqtt = require('mqtt');
-const util = require('util');
+const {promisify, util } = require('util');
 const fs = require('fs'); 
 
 const settings = require(path.join(__dirname,'settings'));
@@ -25,7 +24,7 @@ const wol = require('wol');
 const meta = require(path.join(__dirname,'meta'));
 const { metaMessage, LOG_TYPE,OverrideLoglevel,getLoglevels } = require("./metaMessage");
 const { MDNSServiceDiscovery } = require('tinkerhub-mdns');
-const { spawn } = require('child_process');
+const { spawn, exec } = require('child_process');
 const find = require('local-devices');
 const BroadlinkProcessorHost="http://127.0.0.1:5384"
 
@@ -2421,6 +2420,7 @@ class broadlinkProcessor {
       }
 }
 exports.broadlinkProcessor = broadlinkProcessor;
+const execAsync = promisify(exec);
 
 class avahiProcessor {
    constructor() { 
@@ -2433,109 +2433,118 @@ class avahiProcessor {
       //connection.connector = mqttClient;
     }); 
   } 
-  process(params) {
-    return new Promise(function (resolve, reject) {
-      try {
-        var Services = [];
-        metaLog({type:LOG_TYPE.VERBOSE, content:'Avahi process started for'+params.command})
-        const avahi = spawn('avahi-browse', ['--all', '--ignore-local', '--resolve', '--terminate', '--parsable']);
-        let buffer = '';
-        const unescapeAvahi = (str = '') => 
-            str
-            .replace(/\\\./g, '.')
-            .replace(/\\(\d{3})/g, (_, dec) => String.fromCharCode(Number(dec)));
 
-        const parseTxtRecords = (rawTxt = '') => {
-          const unescaped = unescapeAvahi(rawTxt);
-          const matches = unescaped.matchAll(/"([^=]+)=([^"]*)"/g);
-          return Object.fromEntries(Array.from(matches, ([, key, val]) => [key, val]));
-        };
+process(params) {
+  return new Promise((resolve, reject) => {
+    try {
+      const Services = [];
+      metaLog({ type: LOG_TYPE.VERBOSE, content: 'Avahi process started for ' + params.command });
+      const avahi = spawn('avahi-browse', ['--all', '--ignore-local', '--resolve', '--terminate', '--parsable']);
+      let buffer = '';
 
-        const getMacAddress = (ipAddress) => {
-            if (!ipAddress) return 'unknown';
-            try {
-                const arpTable = fs.readFileSync('/proc/net/arp', 'utf8');
-                const lines = arpTable.split('\n');
-                for (let i = 1; i < lines.length; i++) { // Sla de header over
-                    const columns = lines[i].split(/\s+/);
-                    if (columns[0] === ipAddress) {
-                        return columns[3] !== '00:00:00:00:00:00' ? columns[3] : 'unknown';
-                    }
-                }
-            } catch (err) {
-                // in case of error accessing /proc/net/arp, give message
-                metaLog({type:LOG_TYPE.WARNING, content:'Problem accessing ARP in AVAHI-call',params:err})
-                return 'unknown';
+      const unescapeAvahi = (str = '') =>
+        str
+          .replace(/\\\./g, '.')
+          .replace(/\\(\d{3})/g, (_, dec) => String.fromCharCode(Number(dec)));
+
+      const parseTxtRecords = (rawTxt = '') => {
+        const unescaped = unescapeAvahi(rawTxt);
+        const matches = unescaped.matchAll(/"([^=]+)=([^"]*)"/g);
+        return Object.fromEntries(Array.from(matches, ([, key, val]) => [key, val]));
+      };
+
+      // Hulpfunctie om ARP-tabel in één keer in een Map te laden
+      const getArpMap = () => {
+        const arpMap = new Map();
+        try {
+          const arpTable = fs.readFileSync('/proc/net/arp', 'utf8');
+          const lines = arpTable.split('\n');
+          for (let i = 1; i < lines.length; i++) {
+            const columns = lines[i].split(/\s+/);
+            if (columns[0] && columns[3] && columns[3] !== '00:00:00:00:00:00') {
+              arpMap.set(columns[0], columns[3]);
             }
-            return 'unknown';
-        };
+          }
+        } catch (err) {
+          metaLog({ type: LOG_TYPE.WARNING, content: 'Problem accessing ARP in AVAHI-call', params: err });
+        }
+        return arpMap;
+      };
 
-        avahi.stdout.on('data', (data) => {
-            buffer += data.toString();
-            const lines = buffer.split('\n');
+      avahi.stdout.on('data', (data) => {
+        buffer += data.toString();
+        const lines = buffer.split('\n');
+        buffer = lines.pop();
+
+        lines.forEach(line => {
+          if (line.startsWith('=')) {
+            const [, iface, protocol, rawName, type, domain, hostname, address, port, rawTxt] = line.split(';');
             
-            buffer = lines.pop();
-            lines.forEach(line => {                // Process only lines that start with '='
-              if (line.startsWith('=')) {
-                const [, iface,protocol,rawName,  type,domain,hostname,address,port,rawTxt] = line.split(';');
-                const txt = parseTxtRecords(rawTxt);
-                const service = {
-                  interface: iface,
-                  protocol,
-                  name:      unescapeAvahi(rawName),
-                  type,
-                  domain,
-                  hostname,
-                  address,
-                  port:      Number(port),
-                  txt,
-                  ip:        address
-                };
+            // Betrouwbare IPv4 check via avahi's eigen protocol-kolom
+            if (protocol !== 'IPv4') {
+              metaLog({ type: LOG_TYPE.DEBUG, content: 'skipping IPV6 mac', params: address });
+              return;
+            }
 
-                if (service.ip.length>=7||ip.length<=15)    // Let's not use IPV6 for now. 
-                { service.mac =   getMacAddress(service.ip) // <--- MAC-address added (lookup via arp-table)                
-                  //console.log(service.name,service.address)
-                  let regex =  RegExp(params.command);
-                  if (regex.test(service.type)) 
-                  { const isDuplicate = Services.some(s => s.name === service.name &&s.mac === service.mac);
-                    if (!isDuplicate) {
-                        if (service.type=="_googlecast._tcp") {   // in-case of googlecast, fn and id can be useful
-                          try {
-                            service.fn = txt.fn || null;
-                            service.id = txt.id || null;
-                          }
-                          catch(err){}
-                        }
-                      metaLog({type:LOG_TYPE.DEBUG, content:'Service ' + params.command + ' found: '+ service.hostname})
-                      Services.push(service);
-                    }
-                  }
-                }
-                else
-                  metaLog({type:LOG_TYPE.DEBUG, content:"skipping IPV6 mac",params:service.ip})
-              };
-          });
+            const regex = new RegExp(params.command);
+            if (!regex.test(type)) return;
+
+            const txt = parseTxtRecords(rawTxt);
+            const service = {
+              interface: iface,
+              protocol,
+              name: unescapeAvahi(rawName),
+              type,
+              domain,
+              hostname,
+              address,
+              port: Number(port),
+              txt,
+              ip: address
+            };
+
+            if (type === '_googlecast._tcp') {
+              service.fn = txt.fn || null;
+              service.id = txt.id || null;
+            }
+
+            // Filter hier voorlopig op naam + IP (MAC komt zo meteen)
+            const isDuplicate = Services.some(s => s.name === service.name && s.ip === service.ip);
+            if (!isDuplicate) {
+              metaLog({ type: LOG_TYPE.DEBUG, content: 'Service ' + params.command + ' found: ' + service.hostname });
+              Services.push(service);
+            }
+          }
+        });
+      });
+
+      avahi.stderr.on('data', (data) => {
+        console.error(`Avahi stderr: ${data}`);
+      });
+
+      avahi.on('close', async (code) => {
+        // 1. Verzamel alle unieke IP-adressen en ping ze parallel om ARP te forceren
+        const uniqueIps = [...new Set(Services.map(s => s.ip))];
+        await Promise.all(
+          uniqueIps.map(ip => execAsync(`ping -c 1 -W 1 ${ip}`).catch(() => {}))
+        );
+
+        // 2. Lees de bijgewerkte ARP-tabel uit en koppel de MAC-adressen
+        const arpMap = getArpMap();
+        Services.forEach(service => {
+          service.mac = arpMap.get(service.ip) || 'unknown';
         });
 
+        resolve(Services);
+      });
 
+    } catch (err) {
+      console.log('Error in Avahi process:', err);
+      reject(err);
+    }
+  });
+}
 
-    avahi.stderr.on('data', (data) => {
-        console.error(`data: ${data}`);
-        resolve(Services)
-    });
-
-    avahi.on('close', (code) => {
-        //console.log(`Avahi-browse process ended with return code ${code}`);
-        //console.log("Discovered:",Services)
-        resolve(Services)
-    })
-  }
-    catch(err){console.log("Error in Avahi process:",err)}
-    return
-
-  })
-
-  }
   query(params) {
     return new Promise(function (resolve, reject) {
       try {
