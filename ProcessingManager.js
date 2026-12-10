@@ -2453,7 +2453,7 @@ process(params) {
         return Object.fromEntries(Array.from(matches, ([, key, val]) => [key, val]));
       };
 
-      // Hulpfunctie om ARP-tabel in één keer in een Map te laden
+      // Help function to read ARP-tabel in Map 
       const getArpMap = () => {
         const arpMap = new Map();
         try {
@@ -2480,7 +2480,7 @@ process(params) {
           if (line.startsWith('=')) {
             const [, iface, protocol, rawName, type, domain, hostname, address, port, rawTxt] = line.split(';');
             
-            // Betrouwbare IPv4 check via avahi's eigen protocol-kolom
+            // Skip IPV6 for now
             if (protocol !== 'IPv4') {
               metaLog({ type: LOG_TYPE.DEBUG, content: 'skipping IPV6 mac', params: address });
               return;
@@ -2508,7 +2508,7 @@ process(params) {
               service.id = txt.id || null;
             }
 
-            // Filter hier voorlopig op naam + IP (MAC komt zo meteen)
+            // Filter by naam + IP (MAC later)
             const isDuplicate = Services.some(s => s.name === service.name && s.ip === service.ip);
             if (!isDuplicate) {
               metaLog({ type: LOG_TYPE.DEBUG, content: 'Service ' + params.command + ' found: ' + service.hostname });
@@ -2523,13 +2523,13 @@ process(params) {
       });
 
       avahi.on('close', async (code) => {
-        // 1. Verzamel alle unieke IP-adressen en ping ze parallel om ARP te forceren
+        // 1. Collect all unique IP-addresses and ping them to force ARP entry
         const uniqueIps = [...new Set(Services.map(s => s.ip))];
         await Promise.all(
           uniqueIps.map(ip => execAsync(`ping -c 1 -W 1 ${ip}`).catch(() => {}))
         );
 
-        // 2. Lees de bijgewerkte ARP-tabel uit en koppel de MAC-adressen
+        // 2. Read aupdate ARP-table for MAC-addresses
         const arpMap = getArpMap();
         Services.forEach(service => {
           service.mac = arpMap.get(service.ip) || 'unknown';
